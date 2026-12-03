@@ -25,7 +25,7 @@ import { listSports, getOdds, clearCache, cacheStats, quota, listActiveProviders
 import { LEAGUE_TO_SPORT_KEY, SUPPORTED_SPORTS, labelFor, sportKeyFor } from './leagues.js';
 import { generateDemoEvents } from './demoData.js';
 import { analyzeEvents } from './smartMoneyAnalyzer.js';
-import { analyzeParlay, findBestParlay } from './parlayOptimizer.js';
+import { analyzeParlay, findBestParlay, generateOptimalParlay } from './parlayOptimizer.js';
 import { saveSnapshot, getPreviousSnapshot, diffSnapshots, purgeOld } from './historicalStore.js';
 
 const app = express();
@@ -298,6 +298,7 @@ app.post('/api/parlay/analyze', (req, res) => {
 app.get('/api/parlay/optimize', async (req, res) => {
   try {
     const { league, maxLegs = 4, minConfidence = 60, minEv = 1 } = req.query;
+    // v14: defaults tightened (the caller can still override via query string)
     const opts = {
       maxLegs: parseInt(maxLegs, 10),
       minConfidence: parseInt(minConfidence, 10),
@@ -333,6 +334,196 @@ app.get('/api/parlay/optimize', async (req, res) => {
   } catch (err) {
     console.error('[/api/parlay/optimize]', err.message);
     res.status(500).json({ error: 'No se pudo optimizar parlay', detail: err.message });
+  }
+});
+
+// ============================================================
+// BOT PARLEY ÓPTIMO — selección automática con 3 modos
+// ============================================================
+// GET /api/parlay/optimo?league=LaLiga&modo=balanceado&numLegs=3&minProb=50&minEv=-8
+//   - modo: 'seguro' | 'balanceado' (default) | 'value'
+//   - numLegs: 2..6 (default 3)
+//   - minProb: % mínimo de probabilidad sharp (default 50)
+//   - minEv: % mínimo de EV (default -8)
+//   - minOdds: cuota mínima por leg (default 1.20)
+//   - maxProb: % máximo de probabilidad (default 97)
+//   - league: si se omite, agrega todas las ligas soportadas
+//
+// El bot recolecta todos los picks aptos, conserva el mejor por evento,
+// prueba todas las combinaciones de numLegs (hasta 5000) y elige la
+// óptima según el criterio del modo, ajustando la probabilidad por
+// correlación ρ=0.15.
+app.get('/api/parlay/optimo', async (req, res) => {
+  try {
+    const {
+      league,
+      modo = 'balanceado',
+      numLegs = 3,
+      minProb = 55,   // v14: subido para menos picks mediocres
+      minEv = -5,     // v14: menos tolerancia a EV negativo
+      minOdds = 1.30, // v14: filtra DC de cuota 1.10-1.20
+      maxProb = 92,   // v14: DC con prob > 0.92 no aportan valor
+    } = req.query;
+
+    const opts = {
+      modo,
+      numLegs: parseInt(numLegs, 10),
+      minProb: parseFloat(minProb),
+      minEv: parseFloat(minEv),
+      minOdds: parseFloat(minOdds),
+      maxProb: parseFloat(maxProb),
+    };
+
+    let allRows = [];
+    if (league) {
+      const sportKey = sportKeyFor(league);
+      if (!sportKey) {
+        return res.status(404).json({ error: `Liga no soportada: ${league}` });
+      }
+      const events = await fetchOddsForSport(sportKey);
+      allRows = analyzeEvents(events);
+    } else {
+      // Agregar todas las ligas
+      for (const sportKey of SUPPORTED_SPORTS) {
+        try {
+          const events = await fetchOddsForSport(sportKey);
+          allRows.push(...analyzeEvents(events));
+        } catch (err) {
+          console.warn(`[parlay/optimo] ${sportKey}: ${err.message}`);
+        }
+      }
+    }
+
+    const result = generateOptimalParlay(allRows, opts);
+    res.json({
+      league: league || 'ALL',
+      ...result,
+    });
+  } catch (err) {
+    console.error('[/api/parlay/optimo]', err.message);
+    res.status(500).json({ error: 'No se pudo generar parley óptimo', detail: err.message });
+  }
+});
+
+// ============================================================
+// BOT PARLEY AUTOMÁTICO — los 3 modos en una sola llamada
+// ============================================================
+// GET /api/parlay/parleys-automaticos?numLegs=3&minProb=50&minEv=-8&league=LaLiga
+// Devuelve los 3 parleys óptimos (seguro/balanceado/value) en paralelo,
+// más el "top picks" del día (mejor pick por evento de todas las ligas).
+// Pensado para alimentar Parley_Bot_Automatico_2026-27.html en una sola petición.
+app.get('/api/parlay/parleys-automaticos', async (req, res) => {
+  try {
+    const {
+      league,
+      numLegs = 3,
+      minProb = 55,   // v14: subido — menos picks mediocres
+      minEv = -5,     // v14: menos EV negativo tolerado
+      minOdds = 1.30, // v14: filtra DC de cuota 1.10-1.20
+      maxProb = 92,   // v14: DC > 0.92 no aportan valor
+    } = req.query;
+
+    const baseOpts = {
+      numLegs: parseInt(numLegs, 10),
+      minProb: parseFloat(minProb),
+      minEv: parseFloat(minEv),
+      minOdds: parseFloat(minOdds),
+      maxProb: parseFloat(maxProb),
+    };
+
+    // 1) Recolectar todos los rows (de una liga o de todas)
+    let allRows = [];
+    if (league) {
+      const sportKey = sportKeyFor(league);
+      if (!sportKey) {
+        return res.status(404).json({ error: `Liga no soportada: ${league}` });
+      }
+      const events = await fetchOddsForSport(sportKey);
+      allRows = analyzeEvents(events);
+    } else {
+      for (const sportKey of SUPPORTED_SPORTS) {
+        try {
+          const events = await fetchOddsForSport(sportKey);
+          allRows.push(...analyzeEvents(events));
+        } catch (err) {
+          console.warn(`[parleys-automaticos] ${sportKey}: ${err.message}`);
+        }
+      }
+    }
+
+    // 2) Generar los 3 parleys óptimos (seguro/balanceado/value)
+    const modos = ['seguro', 'balanceado', 'value'];
+    const parleys = modos.map(modo => generateOptimalParlay(allRows, { ...baseOpts, modo }));
+
+    // 3) Top picks del día: mejor pick por evento (el de mayor sharpPct),
+    //    filtrando los aptos para parley. Ordenados por confianza.
+    const porEvento = new Map();
+    for (const r of allRows) {
+      if (r.verdict === 'AVOID') continue;
+      if (r.sharpPct < minProb) continue;
+      if (r.evPct < minEv) continue;
+      if ((r.publicOdds || 0) < minOdds) continue;
+      const evKey = r.eventId || `${r.homeTeam}|${r.awayTeam}`;
+      const existente = porEvento.get(evKey);
+      if (!existente || r.sharpPct > existente.sharpPct) {
+        porEvento.set(evKey, r);
+      }
+    }
+    // v14: limitar dobles oportunidades en el top picks — max 1 DC en top 5,
+    // max 3 en top 20. Sin este tope, las DCs (con prob 0.80-0.95 por estructura)
+    // dominan el top picks y muestran solo cuotas 1.10-1.20 sin valor.
+    const rankedPicks = [...porEvento.values()]
+      .sort((a, b) => b.confidence - a.confidence || b.sharpPct - a.sharpPct);
+    const MAX_DC_TOP_5 = 1;
+    const MAX_DC_TOP_20 = 3;
+    const topPicksRaw = [];
+    let dcInTop5 = 0, dcInTop20 = 0;
+    for (const r of rankedPicks) {
+      const isDc = !!r.isDoubleChance;
+      const inTop5 = topPicksRaw.length < 5;
+      const inTop20 = topPicksRaw.length < 20;
+      if (isDc && inTop5 && dcInTop5 >= MAX_DC_TOP_5) continue;
+      if (isDc && inTop20 && dcInTop20 >= MAX_DC_TOP_20) continue;
+      if (isDc && inTop5) dcInTop5++;
+      if (isDc && inTop20) dcInTop20++;
+      topPicksRaw.push(r);
+      if (topPicksRaw.length >= 20) break;
+    }
+    const topPicks = topPicksRaw.map(r => ({
+        homeTeam: r.homeTeam,
+        awayTeam: r.awayTeam,
+        liga: r.sportKey ? labelFor(r.sportKey) : (r.league || ''),
+        market: r.market,
+        selection: r.selection,
+        prob: +r.sharpPct.toFixed(2),
+        cuota: +(r.publicOdds || 0).toFixed(2),
+        ev: +r.evPct.toFixed(2),
+        confidence: r.confidence,
+        verdict: r.verdict,
+        isDoubleChance: !!r.isDoubleChance,
+        etiqueta: r.isDoubleChance ? 'anclaje (doble oportunidad)'
+                : (r.sharpPct >= 65 ? 'favorito claro'
+                : r.sharpPct >= 50 ? 'favorito moderado'
+                : 'underdog/value'),
+      }));
+
+    // 4) Resumen agregado
+    const ligasActivas = [...new Set(allRows.map(r => r.sportKey).filter(Boolean))].length;
+    const eventosUnicos = porEvento.size;
+
+    res.json({
+      league: league || 'ALL',
+      generadoEn: new Date().toISOString(),
+      totalPicksAnalizados: allRows.length,
+      ligasActivas,
+      eventosAptos: eventosUnicos,
+      filtros: baseOpts,
+      parleys,   // array de 3: [{modo:'seguro',...}, {modo:'balanceado',...}, {modo:'value',...}]
+      topPicks,  // mejores picks individuales del día
+    });
+  } catch (err) {
+    console.error('[/api/parlay/parleys-automaticos]', err.message);
+    res.status(500).json({ error: 'No se pudieron generar los parleys automáticos', detail: err.message });
   }
 });
 

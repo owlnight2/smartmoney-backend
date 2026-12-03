@@ -116,6 +116,17 @@ export function analyzeEvent(event) {
       // STEAM: los sharps concentran dinero (sharp% alto y varias casas)
       const steam = sharpPct > 60 && effectiveSharpKeys.length >= 2;
 
+      // === DETECCIÓN DE DOBLE OPORTUNIDAD / MERCADOS DE COBERTURA ===
+      // double_chance (The Odds API) y mercados 1X/12/X2 son selecciones que
+      // cubren 2 de 3 resultados → su probabilidad "natural" es 0.80-0.95.
+      // Sin penalización, dominan el ranking por "mayor probabilidad" y llenan
+      // el parley de picks de cuota ~1.10-1.20 (poco valor). Los marcamos para
+      // que el optimizer los limite a 1 por parley y baje su confidence.
+      const isDoubleChance = (marketKey === 'double_chance' ||
+        /^1X$|^12$|^X2$/.test(marketKey) ||
+        /doble oportunidad/i.test(String(sel.name)) ||
+        / o (empate|\w+)$/i.test(String(sel.name)));  // "Local o Empate", "Empate o Visitante"
+
       // === MEJORAS DE ACIERTO (2026-11-17) ===
       // 1. EV (Expected Value): cuánto vale cada euro apostado en esta selección,
       //    comparado con la cuota pública. EV > 5% = value real.
@@ -152,6 +163,10 @@ export function analyzeEvent(event) {
       confidence += steam ? 10 : 0; // +10 si hay STEAM
       confidence += Math.min(7, (effectiveSharpKeys.length - 1) * 3.5); // más books sharp = +confianza
       confidence += sharpPct > 60 ? 5 : 0; // sharpPct alto suma
+      // Penalización a dobles oportunidades: su probabilidad alta es estructural
+      // (cubre 2 resultados), no señal de valor. Bajamos confidence para que
+      // no dominen el ranking de picks, sin llegar a AVOID (siguen siendo legítimos).
+      if (isDoubleChance) confidence -= 15;
       confidence = Math.max(0, Math.min(100, Math.round(confidence)));
 
       let verdict, verdictClass;
@@ -182,6 +197,8 @@ export function analyzeEvent(event) {
         confidence,
         rlm,
         steam,
+        // Marca de doble oportunidad para que el optimizer lo limite a 1/parley
+        isDoubleChance,
         verdict,
         verdictClass,
         sharpSources: effectiveSharpKeys,

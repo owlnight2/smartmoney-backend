@@ -201,6 +201,98 @@ Y en el frontend:
 window.SM_BACKEND_URL = 'https://api.midominio.com';
 ```
 
+## 🤖 Bot Parley Óptimo
+
+El backend incluye un **bot** que selecciona automáticamente los mejores picks y genera el parley con mayor probabilidad de ganar. Es la versión server-side del bot de los frontends (`botGenerarParleyOptimo` en Tata Iraka / Linemate).
+
+### Endpoint
+
+```
+GET /api/parlay/optimo
+```
+
+**Query params** (todos opcionales):
+
+| Param      | Default     | Descripción                                             |
+|------------|-------------|---------------------------------------------------------|
+| `modo`     | `balanceado`| `seguro` \| `balanceado` \| `value`                     |
+| `numLegs`  | `3`         | Nº de legs del parlay (2-6, se clampea)                 |
+| `minProb`  | `50`        | Probabilidad sharp mínima (%) por leg                   |
+| `minEv`    | `-8`        | EV mínimo (%) por leg                                   |
+| `minOdds`  | `1.20`      | Cuota mínima por leg (parleyabilidad)                   |
+| `maxProb`  | `97`        | Probabilidad máxima (%) (cuotas < 1.03 no aportan)      |
+| `league`   | (todas)     | `LaLiga`, `Premier`, `NFL`, `NBA`, `MLB`... o vacío     |
+
+### Modos
+
+- 🛡️ **`seguro`** → maximiza la **probabilidad de acierto** del parley (ajustada por correlación ρ=0.15). Ideal para bankrolls conservadores.
+- ⚖️ **`balanceado`** (default) → maximiza la **fracción Kelly** (¼ Kelly, cap 5%). Equilibra probabilidad y valor.
+- 💎 **`value`** → maximiza el **EV combinado**. Más agresivo, busca edge puro.
+
+### Ejemplo
+
+```bash
+curl "http://localhost:8787/api/parlay/optimo?league=LaLiga&modo=balanceado&numLegs=3"
+```
+
+```bash
+curl "http://localhost:8787/api/parlay/optimo?modo=seguro&numLegs=4&minProb=55&minEv=-5"
+```
+
+### Respuesta
+
+```json
+{
+  "league": "LaLiga",
+  "found": true,
+  "modo": "balanceado",
+  "modoLabel": "⚖️ Balanceado",
+  "criterio": "fracción Kelly",
+  "numLegs": 3,
+  "confianza": "MEDIA",
+  "confianzaEmoji": "🟡",
+  "metricas": {
+    "probAcierto": 24.08,
+    "probIndependiente": 25.50,
+    "cuotaCombinada": 17.28,
+    "evCombinado": 316.12,
+    "kellyFraccion": 0.0485,
+    "kellyPct": 4.85,
+    "stakeSugerido": 4.85,
+    "pagoPotencial": 83.88,
+    "gananciaNeta": 79.03,
+    "roi": 1631.5
+  },
+  "rho": 0.15,
+  "picks": [
+    {
+      "n": 1, "homeTeam": "Villarreal", "awayTeam": "FC Barcelona",
+      "market": "h2h", "selection": "Villarreal",
+      "prob": 65.0, "cuota": 2.5, "ev": 61.63,
+      "etiqueta": "favorito claro"
+    }
+  ],
+  "meta": {
+    "candidatosAptos": 75,
+    "topEvaluados": 8,
+    "combinacionesProbadas": 56,
+    "filtros": { "minProb": 50, "minEv": -8, "minOdds": 1.2, "maxProb": 97, "numLegs": 3 }
+  },
+  "timestamp": "2026-12-01T..."
+}
+```
+
+### Algoritmo
+
+1. **Recolección**: para cada evento de la liga (o todas si se omite), calcula todos los mercados y filtra por los umbrales (`minProb`, `minEv`, `minOdds`, `maxProb`).
+2. **Selección por evento**: conserva solo el mejor pick de cada evento (score compuesto según el modo) — evita 2 legs del mismo partido.
+3. **Top M**: ordena por score y toma los `max(numLegs+3, 8)` mejores (capado a 15).
+4. **Combinatoria**: prueba todas las combinaciones de `numLegs` legs (capado a 5000) y calcula cuota combinada, probabilidad independiente, probabilidad ajustada por correlación ρ=0.15, EV y fracción Kelly.
+5. **Optimización**: elige la combinación óptima según el criterio del modo.
+6. **Validación**: descarta combinaciones con picks correlacionados negativamente (picks opuestos del mismo evento).
+
+La **confianza** (ALTA/MEDIA/BAJA) combina la probabilidad de acierto con un factor de EV para que un parley con EV muy negativo no se etiquete como "ALTA".
+
 ## ⚠️ Limitaciones
 
 - **Cuota The Odds API**: 500 req/mes en plan free. Con `CACHE_TTL=60s` y 8 ligas, consumes ~8 req/min = ~480/h = cuota agotada en ~1h de uso continuo. Para uso serio, pasa a plan de pago (~$50/mes para 5000 req/mes).
@@ -214,4 +306,4 @@ window.SM_BACKEND_URL = 'https://api.midominio.com';
 node src/test.js
 ```
 
-Salida esperada: `29 OK · 0 FAILED`.
+Salida esperada: 8 secciones (incluye `[8] Bot Parley Óptimo` con los 3 modos).
